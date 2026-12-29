@@ -1,0 +1,45 @@
+name: LLVM Stale Good First Issues Digest
+
+on:
+  schedule:
+    # Runs once per day at 15:00 UTC (8:00 AM MST / 7:00 AM PST)
+    - cron: "0 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: llvm-stale-digest
+  cancel-in-progress: false
+
+jobs:
+  stale-digest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore digest state
+        uses: actions/cache@v4
+        with:
+          path: state.json
+          key: llvm-stale-digest-state-${{ github.run_id }}
+          restore-keys: |
+            llvm-stale-digest-state-
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Send daily stale assigned issues digest (25 per batch)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SMTP_HOST: ${{ vars.SMTP_HOST || 'smtp.gmail.com' }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: python notifier.py --stale-digest --stale-days 14 --limit 25

@@ -26,6 +26,7 @@ REPO = "llvm/llvm-project"
 LABEL = "good first issue"
 DEFAULT_STATE_FILE = Path(__file__).with_name("state.json")
 DEFAULT_ENV_FILE = Path(__file__).with_name(".env")
+DEFAULT_LABEL_MAX_AGE_HOURS = 48
 
 
 def load_dotenv(env_path: Path = DEFAULT_ENV_FILE) -> None:
@@ -44,18 +45,19 @@ def load_dotenv(env_path: Path = DEFAULT_ENV_FILE) -> None:
 
 
 def load_state(state_path: Path) -> dict:
-    """Load persisted state (seen issue numbers and last ETag)."""
+    """Load persisted state (seen issue numbers, ETag, and stale digest history)."""
     if not state_path.exists():
-        return {"seen_issues": [], "etag": None, "initialized": False}
+        return {"seen_issues": [], "stale_digested": [], "etag": None, "initialized": False}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         return {
             "seen_issues": list(data.get("seen_issues", [])),
+            "stale_digested": list(data.get("stale_digested", [])),
             "etag": data.get("etag"),
             "initialized": bool(data.get("initialized", False)),
         }
     except (json.JSONDecodeError, OSError):
-        return {"seen_issues": [], "etag": None, "initialized": False}
+        return {"seen_issues": [], "stale_digested": [], "etag": None, "initialized": False}
 
 
 def save_state(state_path: Path, state: dict) -> None:
@@ -63,25 +65,13 @@ def save_state(state_path: Path, state: dict) -> None:
     state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
-def fetch_good_first_issues(
-    etag: str | None = None,
-    github_token: str | None = None,
-    per_page: int = 50,
-) -> tuple[list[dict] | None, str | None, dict[str, str]]:
-    """Fetch open `good first issue` issues sorted by most recently updated.
+def parse_github_datetime(ts: str) -> datetime:
+    """Parse an ISO-8601 GitHub timestamp into a UTC-aware datetime."""
+    return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
-    Returns (issues_or_none_if_304, new_etag, rate_limit_info).
-    """
-    query = urllib.parse.urlencode(
-        {
-            "labels": LABEL,
-            "state": "open",
-            "sort": "updated",
-            "direction": "desc",
-            "per_page": str(per_page),
-        }
-    )
-    url = f"https://api.github.com/repos/{REPO}/issues?{query}"
+
+def github_headers(github_token: str | None = None, etag: str | None = None) -> dict[str, str]:
+    """Build standard GitHub REST API request headers."""
     headers = {
         "Accept": "application/vnd.github+json",
         "User-Agent": "llvm-good-first-issue-notifier/1.0",
@@ -91,6 +81,32 @@ def fetch_good_first_issues(
         headers["Authorization"] = f"Bearer {github_token}"
     if etag:
         headers["If-None-Match"] = etag
+    return headers
+
+
+def fetch_good_first_issues(
+    etag: str | None = None,
+    github_token: str | None = None,
+    per_page: int = 50,
+    page: int = 1,
+    direction: str = "desc",
+) -> tuple[list[dict] | None, str | None, dict[str, str]]:
+    """Fetch open `good first issue` issues sorted by updated timestamp.
+
+    Returns (issues_or_none_if_304, new_etag, rate_limit_info).
+    """
+    query = urllib.parse.urlencode(
+        {
+            "labels": LABEL,
+            "state": "open",
+            "sort": "updated",
+            "direction": direction,
+            "per_page": str(per_page),
+            "page": str(page),
+        }
+    )
+    url = f"https://api.github.com/repos/{REPO}/issues?{query}"
+    headers = github_headers(github_token=github_token, etag=etag)
 
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
@@ -253,6 +269,125 @@ def notify_new_issues(issues: list[dict]) -> None:
             print(f"[ntfy] Sent push notification for #{info['number']}")
 
 
+def was_label_added_recently(
+    issue_number: int,
+    github_token: str | None = None,
+    max_age_hours: int = DEFAULT_LABEL_MAX_AGE_HOURS,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True if `good first issue` was labeled on this issue within max_age_hours."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    latest_labeled_at: datetime | None = None
+
+    for page in range(1, 4):
+        url = f"https://api.github.com/repos/{REPO}/issues/{issue_number}/events?per_page=100&page={page}"
+        req = urllib.request.Request(url, headers=github_headers(github_token=github_token), method="GET")
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            events = json.loads(resp.read().decode("utf-8"))
+        for ev in events:
+            if ev.get("event") == "labeled":
+                label_name = (ev.get("label") or {}).get("name", "")
+                if label_name.lower() == LABEL.lower() and ev.get("created_at"):
+                    latest_labeled_at = parse_github_datetime(ev["created_at"])
+        if len(events) < 100:
+            break
+
+    if latest_labeled_at is None:
+        return False
+    age_hours = (now_utc - latest_labeled_at).total_seconds() / 3600.0
+    return age_hours <= max_age_hours
+
+
+def fetch_stale_assigned_issues(
+    stale_days: int = 14,
+    max_pages: int = 4,
+    github_token: str | None = None,
+    now_utc: datetime | None = None,
+) -> list[dict]:
+    """Fetch open `good first issue` issues that are assigned but inactive for >= stale_days."""
+    now_utc = now_utc or datetime.now(timezone.utc)
+    stale_issues: list[dict] = []
+
+    for page in range(1, max_pages + 1):
+        issues, _, _ = fetch_good_first_issues(
+            github_token=github_token,
+            per_page=100,
+            page=page,
+            direction="asc",
+        )
+        if not issues:
+            break
+        reached_recent = False
+        for issue in issues:
+            updated_at = issue.get("updated_at")
+            if not updated_at:
+                continue
+            age_days = (now_utc - parse_github_datetime(updated_at)).total_seconds() / 86400.0
+            if age_days < stale_days:
+                reached_recent = True
+                continue
+            if issue.get("assignees"):
+                stale_issues.append(issue)
+        if reached_recent or len(issues) < 100:
+            break
+
+    return stale_issues
+
+
+def notify_stale_digest(issues: list[dict], stale_days: int) -> None:
+    """Send a single batched digest email (and optional summary push) for stale assigned issues."""
+    now_utc = datetime.now(timezone.utc)
+    date_str = now_utc.strftime("%Y-%m-%d")
+    subject = f"[LLVM Backup Digest - {date_str}] {len(issues)} Stale Assigned Good First Issues"
+
+    text_lines = [
+        f"Here are {len(issues)} open LLVM 'good first issue' issues that are assigned but have had no activity for >= {stale_days} days.",
+        "LLVM guidelines suggest pinging the assignee and waiting a week before asking to take over.",
+        "",
+    ]
+    html_items: list[str] = []
+
+    for idx, issue in enumerate(issues, start=1):
+        info = format_issue_summary(issue)
+        age_days = int((now_utc - parse_github_datetime(info["updated_at"])).total_seconds() / 86400.0)
+        text_lines.append(
+            f"{idx}. #{info['number']}: {info['title']}\n"
+            f"   Assignee: {info['assignee_text']} | Inactive: {age_days}d | Updated: {info['updated_at'][:10]}\n"
+            f"   {info['url']}\n"
+        )
+        html_items.append(
+            f"<li>"
+            f"<strong><a href=\"{html.escape(info['url'], quote=True)}\">#{info['number']}: {html.escape(info['title'])}</a></strong><br>"
+            f"Assignee: <code>{html.escape(info['assignee_text'])}</code> &bull; "
+            f"Inactive: <strong>{age_days} days</strong> (last updated {html.escape(info['updated_at'][:10])})"
+            f"</li>"
+        )
+
+    html_body = (
+        f"<h2>LLVM Backup Bucket: {len(issues)} Stale Assigned <code>good first issue</code>s</h2>"
+        f"<p>No activity for &ge; {stale_days} days. Tip: ping the assignee and wait ~1 week per LLVM guidelines.</p>"
+        f"<ol>{''.join(html_items)}</ol>"
+    )
+
+    email_configured = bool(
+        os.environ.get("SMTP_USER", "").strip()
+        and os.environ.get("SMTP_PASSWORD", "").strip()
+    )
+    if email_configured:
+        send_email(subject, "\n".join(text_lines), html_body)
+        print(f"[email] Sent stale digest with {len(issues)} issues.")
+    else:
+        print(f"[email] Skipped stale digest (SMTP_USER/SMTP_PASSWORD not set).")
+
+    if os.environ.get("NTFY_TOPIC", "").strip():
+        send_ntfy(
+            title=f"LLVM Backup Digest ({len(issues)} issues)",
+            message=f"Sent {len(issues)} stale assigned good first issues (inactive >= {stale_days}d) to your email.",
+            click_url=f"https://github.com/{REPO}/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22+sort%3Aupdated-asc",
+        )
+        print("[ntfy] Sent stale digest summary push.")
+
+
 def run_check(state_path: Path, seed_only: bool = False) -> int:
     """Perform one check cycle. Returns count of newly notified issues."""
     state = load_state(state_path)
@@ -260,8 +395,39 @@ def run_check(state_path: Path, seed_only: bool = False) -> int:
     github_token = os.environ.get("GITHUB_TOKEN", "").strip() or None
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if not state["initialized"] or seed_only:
+        seeded_numbers: list[int] = []
+        first_etag: str | None = None
+        last_rate = {"remaining": "?", "limit": "?"}
+        for page in (1, 2):
+            issues, page_etag, rate_info = fetch_good_first_issues(
+                etag=None,
+                github_token=github_token,
+                per_page=100,
+                page=page,
+            )
+            last_rate = rate_info
+            if page == 1:
+                first_etag = page_etag
+            if not issues:
+                break
+            seeded_numbers.extend(issue["number"] for issue in issues)
+            if len(issues) < 100:
+                break
+        seen.update(seeded_numbers)
+        state["seen_issues"] = sorted(seen)[-1000:]
+        state["etag"] = first_etag
+        state["initialized"] = True
+        save_state(state_path, state)
+        print(
+            f"[{now}] Seeded {len(seeded_numbers)} existing open 'good first issue' issues "
+            f"(rate remaining: {last_rate['remaining']}/{last_rate['limit']})."
+        )
+        return 0
+
     issues, new_etag, rate_info = fetch_good_first_issues(
-        etag=None if seed_only else state.get("etag"),
+        etag=state.get("etag"),
         github_token=github_token,
     )
 
@@ -269,34 +435,59 @@ def run_check(state_path: Path, seed_only: bool = False) -> int:
         print(f"[{now}] 304 Not Modified (rate remaining: {rate_info['remaining']}/{rate_info['limit']})")
         return 0
 
-    current_numbers = [issue["number"] for issue in issues]
-    if not state["initialized"] or seed_only:
-        seen.update(current_numbers)
-        state["seen_issues"] = sorted(seen)[-500:]
-        state["etag"] = new_etag
-        state["initialized"] = True
-        save_state(state_path, state)
-        print(
-            f"[{now}] Seeded {len(current_numbers)} existing open 'good first issue' issues "
-            f"(rate remaining: {rate_info['remaining']}/{rate_info['limit']})."
-        )
-        return 0
+    candidates = [issue for issue in issues if issue["number"] not in seen]
+    new_issues: list[dict] = []
+    skipped_old: list[int] = []
+    for issue in candidates:
+        if was_label_added_recently(issue["number"], github_token=github_token):
+            new_issues.append(issue)
+        else:
+            skipped_old.append(issue["number"])
 
-    new_issues = [issue for issue in issues if issue["number"] not in seen]
+    if skipped_old:
+        print(f"[{now}] Ignored {len(skipped_old)} older bumped issue(s): {skipped_old}")
+        seen.update(skipped_old)
+
     if new_issues:
         # Notify oldest-first among the new batch so they arrive in chronological order
         new_issues.reverse()
-        print(f"[{now}] Found {len(new_issues)} new 'good first issue'(s)!")
+        print(f"[{now}] Found {len(new_issues)} newly labeled 'good first issue'(s)!")
         notify_new_issues(new_issues)
         seen.update(issue["number"] for issue in new_issues)
     else:
         print(f"[{now}] Checked {len(issues)} issues, no new ones (rate remaining: {rate_info['remaining']}/{rate_info['limit']}).")
 
-    state["seen_issues"] = sorted(seen)[-500:]
+    state["seen_issues"] = sorted(seen)[-1000:]
     state["etag"] = new_etag
     state["initialized"] = True
     save_state(state_path, state)
     return len(new_issues)
+
+
+def run_stale_digest(state_path: Path, stale_days: int = 14, limit: int = 25) -> int:
+    """Send a daily batched digest of stale assigned `good first issue`s."""
+    state = load_state(state_path)
+    digested = set(state.get("stale_digested", []))
+    github_token = os.environ.get("GITHUB_TOKEN", "").strip() or None
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    stale_issues = fetch_stale_assigned_issues(stale_days=stale_days, github_token=github_token)
+    if not stale_issues:
+        print(f"[{now}] No stale assigned 'good first issue's (>= {stale_days}d) found.")
+        return 0
+
+    batch = [issue for issue in stale_issues if issue["number"] not in digested][:limit]
+    if not batch:
+        # All stale issues have been shown in prior digests; start a fresh cycle
+        digested.clear()
+        batch = stale_issues[:limit]
+
+    notify_stale_digest(batch, stale_days=stale_days)
+    digested.update(issue["number"] for issue in batch)
+    state["stale_digested"] = sorted(digested)[-1000:]
+    save_state(state_path, state)
+    print(f"[{now}] Sent stale digest with {len(batch)} issues.")
+    return len(batch)
 
 
 def send_test_notification() -> None:
@@ -330,8 +521,11 @@ def main() -> None:
     mode.add_argument("--once", action="store_true", help="Run a single check and exit.")
     mode.add_argument("--watch", action="store_true", help="Poll continuously (default).")
     mode.add_argument("--seed", action="store_true", help="Seed state.json with current issues without notifying.")
+    mode.add_argument("--stale-digest", action="store_true", help="Send a batched digest of stale assigned issues.")
     mode.add_argument("--test", action="store_true", help="Send a test notification and exit.")
     parser.add_argument("--interval", type=int, default=int(os.environ.get("POLL_INTERVAL_SECONDS", "60")), help="Polling interval in seconds for --watch (default: 60).")
+    parser.add_argument("--stale-days", type=int, default=14, help="Minimum days of inactivity for --stale-digest (default: 14).")
+    parser.add_argument("--limit", type=int, default=25, help="Max issues per --stale-digest email (default: 25).")
     parser.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE, help="Path to state.json.")
     args = parser.parse_args()
 
@@ -341,6 +535,10 @@ def main() -> None:
 
     if args.seed:
         run_check(args.state_file, seed_only=True)
+        return
+
+    if args.stale_digest:
+        run_stale_digest(args.state_file, stale_days=args.stale_days, limit=args.limit)
         return
 
     if args.once:

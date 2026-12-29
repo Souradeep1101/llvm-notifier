@@ -2,6 +2,13 @@
 
 Get notified immediately (within ~30–60 seconds locally, or ~5 minutes via free GitHub Actions) whenever an issue in [`llvm/llvm-project`](https://github.com/llvm/llvm-project) is assigned the **`good first issue`** label—with **$0 cloud costs**.
 
+## Two Buckets: Instant Alerts + Daily Stale Backup
+1. **Bucket 1 — Instant Newly Labeled Issues** ([`.github/workflows/notify.yml`](.github/workflows/notify.yml), every ~5 min):
+   - Verifies via GitHub issue events that `good first issue` was actually added recently (within the last 48 hours), so old issues bumped by *"are you still working on this?"* comments don't trigger false alarms.
+2. **Bucket 2 — Daily Stale Assigned Backup Digest** ([`.github/workflows/stale-digest.yml`](.github/workflows/stale-digest.yml), once daily at 15:00 UTC):
+   - Sends **one single batched email** with up to **25** open `good first issue`s that are already assigned but inactive for **>= 14 days**, listing each assignee and days inactive so you can ping them and wait a week per LLVM guidelines.
+   - You can also trigger a batch anytime manually via **Actions → LLVM Stale Good First Issues Digest → Run workflow**, or locally with `python notifier.py --stale-digest --stale-days 14 --limit 25`.
+
 ## Why it's fast and free
 - **Sorts by `updated`**, not `created`, so it catches both brand-new issues and older issues that just received the `good first issue` label.
 - **Uses GitHub `ETag` (`If-None-Match`)**, so `304 Not Modified` responses do not burn through rate limits.
